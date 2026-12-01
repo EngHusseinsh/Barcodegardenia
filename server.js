@@ -3,45 +3,109 @@ const crypto = require('crypto');
 const { Pool } = require('pg');
 
 const url = process.env.DATABASE_URL;
-if (!url) { console.error('DATABASE_URL is required'); process.exit(1); }
-const pool = new Pool({ connectionString: url, ssl: /localhost|127\.0\.0\.1/.test(url) ? false : { rejectUnauthorized: false } });
 const ADMIN = process.env.ADMIN_PASSWORD || '';
+if (!url) { console.error('DATABASE_URL is required'); process.exit(1); }
+if (ADMIN.length < 8) { console.error('ADMIN_PASSWORD must be set (8+ characters)'); process.exit(1); }
+const pool = new Pool({ connectionString: url, ssl: /localhost|127\.0\.0\.1/.test(url) ? false : { rejectUnauthorized: false } });
+const SECRET = process.env.SESSION_SECRET || crypto.createHash('sha256').update('s:' + ADMIN).digest('hex');
 
-const h = (x) => crypto.createHash('sha256').update(String(x)).digest();
-function auth(req, res, next) {
-  if (!ADMIN) return res.status(500).json({ error: 'ADMIN_PASSWORD not set' });
-  if (crypto.timingSafeEqual(h(req.get('x-admin-password') || ''), h(ADMIN))) return next();
-  res.status(401).json({ error: 'unauthorized' });
+const hashPw = (p) => { const s = crypto.randomBytes(16).toString('hex'); return s + ':' + crypto.scryptSync(p, s, 64).toString('hex'); };
+const checkPw = (p, st) => {
+  const [s, hex] = String(st).split(':');
+  if (!s || !hex) return false;
+  const a = Buffer.from(hex, 'hex'), b = crypto.scryptSync(String(p), s, 64);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+};
+const DUMMY = hashPw('dummy-password');
+const mac = (b) => crypto.createHmac('sha256', SECRET).update(b).digest('base64url');
+const sign = (u) => { const b = Buffer.from(JSON.stringify({ u, e: Date.now() + 12 * 3600e3 })).toString('base64url'); return b + '.' + mac(b); };
+function verify(tok) {
+  if (!tok) return null;
+  const [b, sig] = tok.split('.');
+  if (!b || !sig) return null;
+  const x = Buffer.from(mac(b)), y = Buffer.from(sig);
+  if (x.length !== y.length || !crypto.timingSafeEqual(x, y)) return null;
+  try { const d = JSON.parse(Buffer.from(b, 'base64url').toString()); return d.e > Date.now() ? d.u : null; } catch (e) { return null; }
 }
+const getCookie = (req, n) => { const m = (req.headers.cookie || '').split(';').map((s) => s.trim()).find((s) => s.startsWith(n + '=')); return m ? m.slice(n.length + 1) : ''; };
+const setCookie = (res, v, age) => res.setHeader('Set-Cookie', 'sid=' + v + '; HttpOnly; SameSite=Lax; Path=/; Max-Age=' + age + (process.env.RENDER ? '; Secure' : ''));
+const w = (f) => (q, s, n) => Promise.resolve(f(q, s, n)).catch(n);
 
+const requireUser = w(async (req, res, next) => {
+  const u = verify(getCookie(req, 'sid'));
+  if (!u) return res.status(401).json({ error: 'login required' });
+  const r = await pool.query('SELECT username, role FROM users WHERE username=$1', [u]);
+  if (!r.rows[0]) return res.status(401).json({ error: 'login required' });
+  req.user = r.rows[0];
+  next();
+});
+const requireAdmin = (req, res, next) => req.user.role === 'admin' ? next() : res.status(403).json({ error: 'admin only' });
+
+const tries = new Map();
 const app = express();
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '1mb' }));
 app.use(express.static('public'));
 
-app.get('/api/products', async (req, res) => {
+app.post('/api/login', w(async (req, res) => {
+  const ip = req.ip, now = Date.now();
+  let t = tries.get(ip);
+  if (!t || now - t.t > 15 * 60e3) t = { n: 0, t: now };
+  if (t.n >= 10) return res.status(429).json({ error: 'too many attempts' });
+  const username = String((req.body || {}).username || '').trim().toLowerCase();
+  const password = String((req.body || {}).password || '');
+  const r = await pool.query('SELECT username, role, password_hash FROM users WHERE username=$1', [username]);
+  const row = r.rows[0];
+  const ok = checkPw(password, row ? row.password_hash : DUMMY) && row;
+  if (!ok) { t.n++; tries.set(ip, t); return res.status(401).json({ error: 'bad login' }); }
+  tries.delete(ip);
+  setCookie(res, sign(row.username), 12 * 3600);
+  res.json({ username: row.username, role: row.role });
+}));
+app.post('/api/logout', (req, res) => { setCookie(res, '', 0); res.json({ ok: true }); });
+app.get('/api/me', requireUser, (req, res) => res.json(req.user));
+
+app.get('/api/products', requireUser, w(async (req, res) => {
   const r = await pool.query('SELECT code, name, price FROM products');
   const o = {};
   r.rows.forEach((x) => { o[x.code] = { name: x.name, price: Number(x.price) }; });
   res.json(o);
-});
-
-app.put('/api/products/:code', auth, async (req, res) => {
+}));
+app.put('/api/products/:code', requireUser, requireAdmin, w(async (req, res) => {
   const { name, price } = req.body || {};
   const p = Number(price);
   if (!name || typeof name !== 'string' || !isFinite(p) || p < 0) return res.status(400).json({ error: 'bad input' });
-  await pool.query(
-    'INSERT INTO products(code,name,price) VALUES($1,$2,$3) ON CONFLICT (code) DO UPDATE SET name=$2, price=$3',
-    [req.params.code, name.slice(0, 200), p]);
+  await pool.query('INSERT INTO products(code,name,price) VALUES($1,$2,$3) ON CONFLICT (code) DO UPDATE SET name=$2, price=$3', [req.params.code, name.slice(0, 200), p]);
   res.json({ ok: true });
-});
-
-app.delete('/api/products/:code', auth, async (req, res) => {
+}));
+app.delete('/api/products/:code', requireUser, requireAdmin, w(async (req, res) => {
   await pool.query('DELETE FROM products WHERE code=$1', [req.params.code]);
   res.json({ ok: true });
-});
+}));
+
+app.get('/api/users', requireUser, requireAdmin, w(async (req, res) => {
+  const r = await pool.query('SELECT username, role FROM users ORDER BY role, username');
+  res.json(r.rows);
+}));
+app.post('/api/users', requireUser, requireAdmin, w(async (req, res) => {
+  const username = String((req.body || {}).username || '').trim().toLowerCase();
+  const password = String((req.body || {}).password || '');
+  if (!/^[\p{L}\p{N}_.-]{2,32}$/u.test(username) || username === 'admin') return res.status(400).json({ error: 'bad username' });
+  if (password.length < 6) return res.status(400).json({ error: 'password must be 6+ characters' });
+  const r = await pool.query("INSERT INTO users(username,password_hash,role) VALUES($1,$2,'staff') ON CONFLICT DO NOTHING", [username, hashPw(password)]);
+  if (!r.rowCount) return res.status(409).json({ error: 'username already exists' });
+  res.json({ ok: true });
+}));
+app.delete('/api/users/:u', requireUser, requireAdmin, w(async (req, res) => {
+  await pool.query("DELETE FROM users WHERE username=$1 AND role<>'admin'", [req.params.u]);
+  res.json({ ok: true });
+}));
 
 app.use((err, req, res, next) => { console.error(err); res.status(500).json({ error: 'server error' }); });
 
-pool.query('CREATE TABLE IF NOT EXISTS products(code TEXT PRIMARY KEY, name TEXT NOT NULL, price NUMERIC(12,2) NOT NULL)')
-  .then(() => app.listen(process.env.PORT || 3000, () => console.log('listening')))
-  .catch((e) => { console.error(e); process.exit(1); });
+(async () => {
+  await pool.query('CREATE TABLE IF NOT EXISTS products(code TEXT PRIMARY KEY, name TEXT NOT NULL, price NUMERIC(12,2) NOT NULL)');
+  await pool.query('CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, role TEXT NOT NULL)');
+  await pool.query("INSERT INTO users(username,password_hash,role) VALUES('admin',$1,'admin') ON CONFLICT (username) DO UPDATE SET password_hash=$1, role='admin'", [hashPw(ADMIN)]);
+  app.listen(process.env.PORT || 3000, () => console.log('listening'));
+})().catch((e) => { console.error(e); process.exit(1); });
