@@ -38,9 +38,10 @@ video{width:100%;max-height:260px;border-radius:10px;background:#000;display:non
 </head>
 <body>
 <main>
-<div class="top"><h1 data-t="title">Shop Barcode Scanner</h1><button class="ghost" id="lang">العربية</button></div>
+<div class="top"><h1 data-t="title">Shop Barcode Scanner</h1><span><button class="ghost" id="logout" style="display:none" data-t="logout">Logout</button> <button class="ghost" id="lang">العربية</button></span></div>
 
-<section class="card">
+<section class="card" id="login" style="display:none"><h2 data-t="loginH">Login</h2><div class="row"><input id="lu" data-p="user" autocomplete="username"><input id="lp" data-p="pass" type="password" autocomplete="current-password"><button id="lbtn" data-t="loginBtn">Login</button></div><p class="err" id="lmsg"></p></section>
+<section class="card" id="sScan" style="display:none">
 <h2 data-t="scanH">Scan an item</h2>
 <input id="scan" autofocus autocomplete="off" inputmode="numeric">
 <div class="row" style="margin-top:8px"><button id="cam" data-t="cam">Use phone camera</button><button class="ghost" id="stopcam" style="display:none" data-t="stop">Stop camera</button></div>
@@ -48,14 +49,14 @@ video{width:100%;max-height:260px;border-radius:10px;background:#000;display:non
 <div class="result" id="res"></div>
 </section>
 
-<section class="card">
+<section class="card" id="sSale" style="display:none">
 <h2 data-t="saleH">Current sale</h2>
 <div class="wrap"><table><thead><tr><th data-t="item">Item</th><th data-t="price">Price</th><th data-t="qty">Qty</th><th data-t="line">Total</th><th></th></tr></thead><tbody id="cart"></tbody></table></div>
 <div class="tot"><span data-t="total">Total</span>: <span id="tot">0.00</span></div>
 <div class="row" style="margin-top:8px;justify-content:flex-end"><button id="print" data-t="print">Print receipt</button><button class="ghost" id="clear" data-t="clear">Clear sale</button></div>
 </section>
 
-<section class="card">
+<section class="card" id="sProd" style="display:none">
 <h2 data-t="prodH">Products</h2>
 <p class="mut" id="mode"></p>
 <div class="row">
@@ -72,14 +73,15 @@ video{width:100%;max-height:260px;border-radius:10px;background:#000;display:non
 <p class="mut" id="impmsg"></p>
 <div class="wrap" style="margin-top:10px"><table><thead><tr><th data-t="barcode">Barcode</th><th data-t="name">Name</th><th data-t="price">Price</th><th></th></tr></thead><tbody id="list"></tbody></table></div>
 </section>
+<section class="card" id="sUsers" style="display:none"><h2 data-t="usersH">Employee accounts</h2><div class="row"><input id="nu" data-p="user"><input id="npw" data-p="pass" type="text"><button id="ucreate" data-t="create">Create account</button></div><p class="mut" id="umsg"></p><div class="wrap"><table><thead><tr><th data-t="user">Username</th><th data-t="role">Role</th><th></th></tr></thead><tbody id="ulist"></tbody></table></div></section>
 </main>
 
 <section id="receipt"></section>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script>
-var T={en:{title:'Shop Barcode Scanner',scanH:'Scan an item',cam:'Use phone camera',stop:'Stop camera',saleH:'Current sale',item:'Item',price:'Price',qty:'Qty',line:'Total',total:'Total',print:'Print receipt',clear:'Clear sale',prodH:'Products',add:'Add / update',imp:'Import Excel / CSV',exp:'Export CSV',barcode:'Barcode',name:'Name',del:'Delete',rm:'Remove',scanPh:'Scan barcode (USB scanner) or type it, then Enter',hint:'Scan an item to see its price.',unknown:'Unknown barcode: ',addBelow:' — add it in Products below.',nocam:'Camera scanning is not supported in this browser. Use a scanner or type the code.',camErr:'Could not open the camera.',shared:'Shared database: products are the same on every device.',local:'Saved in this browser only.',noWrite:'You can scan, but only editors can change products.',imported:'Imported items: ',importErr:'Could not read the file.',receipt:'Receipt',empty:'Nothing to print.'},
-ar:{title:'ماسح باركود المتجر',scanH:'امسح منتجًا',cam:'استخدم كاميرا الهاتف',stop:'إيقاف الكاميرا',saleH:'عملية البيع الحالية',item:'المنتج',price:'السعر',qty:'الكمية',line:'الإجمالي',total:'المجموع',print:'طباعة الإيصال',clear:'مسح العملية',prodH:'المنتجات',add:'إضافة / تحديث',imp:'استيراد Excel / CSV',exp:'تصدير CSV',barcode:'الباركود',name:'الاسم',del:'حذف',rm:'إزالة',scanPh:'امسح الباركود أو اكتبه ثم Enter',hint:'امسح منتجًا لعرض سعره.',unknown:'باركود غير معروف: ',addBelow:' — أضفه في قسم المنتجات أدناه.',nocam:'مسح الكاميرا غير مدعوم في هذا المتصفح. استخدم قارئ باركود أو اكتب الرمز.',camErr:'تعذر فتح الكاميرا.',shared:'قاعدة بيانات مشتركة: المنتجات نفسها على كل الأجهزة.',local:'محفوظ في هذا المتصفح فقط.',noWrite:'يمكنك المسح فقط، وتعديل المنتجات للمحررين.',imported:'عدد المنتجات المستوردة: ',importErr:'تعذر قراءة الملف.',receipt:'إيصال',empty:'لا يوجد ما يُطبع.'}};
+var T={en:{title:'Shop Barcode Scanner',scanH:'Scan an item',cam:'Use phone camera',stop:'Stop camera',saleH:'Current sale',item:'Item',price:'Price',qty:'Qty',line:'Total',total:'Total',print:'Print receipt',clear:'Clear sale',prodH:'Products',add:'Add / update',imp:'Import Excel / CSV',exp:'Export CSV',barcode:'Barcode',name:'Name',del:'Delete',rm:'Remove',scanPh:'Scan barcode (USB scanner) or type it, then Enter',hint:'Scan an item to see its price.',unknown:'Unknown barcode: ',addBelow:' — add it in Products below.',nocam:'Camera scanning is not supported in this browser. Use a scanner or type the code.',camErr:'Could not open the camera.',shared:'Shared database: products are the same on every device.',local:'Saved in this browser only.',noWrite:'You can scan, but only editors can change products.',imported:'Imported items: ',importErr:'Could not read the file.',receipt:'Receipt',empty:'Nothing to print.',loginH:'Login',user:'Username',pass:'Password',loginBtn:'Login',logout:'Logout',bad:'Wrong username or password.',tooMany:'Too many attempts. Try again in 15 minutes.',relogin:'Please log in again.',usersH:'Employee accounts',create:'Create account',role:'Role',roleAdmin:'Admin',roleStaff:'Employee',created:'Account created.'},
+ar:{title:'ماسح باركود المتجر',scanH:'امسح منتجًا',cam:'استخدم كاميرا الهاتف',stop:'إيقاف الكاميرا',saleH:'عملية البيع الحالية',item:'المنتج',price:'السعر',qty:'الكمية',line:'الإجمالي',total:'المجموع',print:'طباعة الإيصال',clear:'مسح العملية',prodH:'المنتجات',add:'إضافة / تحديث',imp:'استيراد Excel / CSV',exp:'تصدير CSV',barcode:'الباركود',name:'الاسم',del:'حذف',rm:'إزالة',scanPh:'امسح الباركود أو اكتبه ثم Enter',hint:'امسح منتجًا لعرض سعره.',unknown:'باركود غير معروف: ',addBelow:' — أضفه في قسم المنتجات أدناه.',nocam:'مسح الكاميرا غير مدعوم في هذا المتصفح. استخدم قارئ باركود أو اكتب الرمز.',camErr:'تعذر فتح الكاميرا.',shared:'قاعدة بيانات مشتركة: المنتجات نفسها على كل الأجهزة.',local:'محفوظ في هذا المتصفح فقط.',noWrite:'يمكنك المسح فقط، وتعديل المنتجات للمحررين.',imported:'عدد المنتجات المستوردة: ',importErr:'تعذر قراءة الملف.',receipt:'إيصال',empty:'لا يوجد ما يُطبع.',loginH:'تسجيل الدخول',user:'اسم المستخدم',pass:'كلمة المرور',loginBtn:'دخول',logout:'خروج',bad:'اسم المستخدم أو كلمة المرور غير صحيحة.',tooMany:'محاولات كثيرة. حاول بعد 15 دقيقة.',relogin:'سجّل الدخول من جديد.',usersH:'حسابات الموظفين',create:'إنشاء حساب',role:'الصلاحية',roleAdmin:'مشرف',roleStaff:'موظف',created:'تم إنشاء الحساب.'}};
 var lang='en',KEY='shop_products_v2',products={},cart=[],db=null,col=null,canWrite=true,lastRes=null;
 try{var sl=localStorage.getItem('shop_lang');if(sl)lang=sl}catch(e){}
 function $(i){return document.getElementById(i)}
@@ -97,8 +99,7 @@ $('lang').onclick=function(){lang=lang==='ar'?'en':'ar';try{localStorage.setItem
 function loadLocal(){try{var s=localStorage.getItem(KEY);if(s)products=JSON.parse(s)}catch(e){}
 if(!Object.keys(products).length)products={'1234567890123':{name:'Cement bag 50kg',price:8.5},'6221031234567':{name:'PVC pipe 1m',price:3.25}}}
 function saveLocal(){try{localStorage.setItem(KEY,JSON.stringify(products))}catch(e){}}
-function pw(){var p=null;try{p=sessionStorage.getItem('shop_pw')}catch(e){}if(!p){p=prompt(lang==='ar'?'كلمة مرور المشرف':'Admin password');if(!p)throw new Error('cancelled');try{sessionStorage.setItem('shop_pw',p)}catch(e){}}return p}
-async function api(m,u,b){var r=await fetch(u,{method:m,headers:{'Content-Type':'application/json','x-admin-password':pw()},body:b?JSON.stringify(b):undefined});if(r.status===401){try{sessionStorage.removeItem('shop_pw')}catch(e){}throw new Error('Wrong password')}if(!r.ok)throw new Error('Error '+r.status)}
+async function api(m,u,b){var r=await fetch(u,{method:m,headers:{'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});if(r.status===401){showLogin();throw new Error(t('relogin'))}var j={};try{j=await r.json()}catch(e){}if(!r.ok)throw new Error(j.error||('Error '+r.status));return j}
 async function setP(c,n,p){await api('PUT','/api/products/'+encodeURIComponent(c),{name:n,price:p});products[c]={name:n,price:p}}
 async function delP(c){await api('DELETE','/api/products/'+encodeURIComponent(c));delete products[c]}
 function renderList(){var h='';Object.keys(products).forEach(function(c){var p=products[c];h+='<tr><td>'+esc(c)+'</td><td>'+esc(p.name)+'</td><td>'+fmt(p.price)+'</td><td>'+(canWrite?'<button class="ghost" data-del="'+esc(c)+'">'+t('del')+'</button>':'')+'</td></tr>'});$('list').innerHTML=h}
@@ -136,7 +137,17 @@ var last='',lt=0;timer=setInterval(async function(){try{var r=await det.detect(v
 catch(e){$('res').innerHTML='<span class="err">'+t('camErr')+'</span>'}};
 $('stopcam').onclick=function(){clearInterval(timer);if(stream)stream.getTracks().forEach(function(x){x.stop()});$('vid').style.display='none';$('stopcam').style.display='none'};
 applyLang();
-(async function(){try{var r=await fetch('/api/products');products=await r.json();db=true;applyLang()}catch(e){}})();
+function showLogin(){$('login').style.display='';['sScan','sSale','sProd','sUsers','logout'].forEach(function(i){$(i).style.display='none'});$('lu').focus()}
+async function start(u){$('login').style.display='none';$('logout').style.display='';canWrite=u.role==='admin';
+$('sScan').style.display='';$('sSale').style.display='';$('sProd').style.display=canWrite?'':'none';$('sUsers').style.display=canWrite?'':'none';
+var r=await fetch('/api/products');if(!r.ok){showLogin();return}products=await r.json();db=true;applyLang();$('scan').focus();if(canWrite)loadUsers()}
+$('lbtn').onclick=async function(){$('lmsg').textContent='';try{var r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('lu').value.trim(),password:$('lp').value})});if(!r.ok){$('lmsg').textContent=r.status===429?t('tooMany'):t('bad');return}$('lp').value='';start(await r.json())}catch(e){$('lmsg').textContent=t('bad')}};
+$('lp').addEventListener('keydown',function(e){if(e.key==='Enter')$('lbtn').click()});
+$('logout').onclick=async function(){try{await fetch('/api/logout',{method:'POST'})}catch(e){}cart=[];renderCart();showLogin()};
+async function loadUsers(){try{var l=await api('GET','/api/users');var h='';l.forEach(function(u){h+='<tr><td>'+esc(u.username)+'</td><td>'+(u.role==='admin'?t('roleAdmin'):t('roleStaff'))+'</td><td>'+(u.role==='admin'?'':'<button class="ghost" data-du="'+esc(u.username)+'">'+t('del')+'</button>')+'</td></tr>'});$('ulist').innerHTML=h}catch(e){}}
+$('ucreate').onclick=async function(){try{await api('POST','/api/users',{username:$('nu').value.trim(),password:$('npw').value});$('nu').value=$('npw').value='';$('umsg').textContent=t('created');loadUsers()}catch(e){$('umsg').textContent=e.message}};
+$('ulist').onclick=async function(e){var u=e.target.getAttribute('data-du');if(u){try{await api('DELETE','/api/users/'+encodeURIComponent(u));loadUsers()}catch(x){$('umsg').textContent=x.message}}};
+(async function(){try{var r=await fetch('/api/me');if(r.ok)start(await r.json());else showLogin()}catch(e){showLogin()}})();
 </script>
 </body>
 </html>
