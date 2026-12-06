@@ -24,11 +24,20 @@ try {
   connStr = u.toString();
 } catch (e) { /* keep as is */ }
 
+// All tables live in their own schema so they never clash with other apps on the same database.
+const SCHEMA = (process.env.DB_SCHEMA || 'gardenia').toLowerCase();
+if (!/^[a-z_][a-z0-9_]*$/.test(SCHEMA)) {
+  console.error('DB_SCHEMA must contain only lowercase letters, digits and underscores.');
+  process.exit(1);
+}
+
 const pool = new Pool({
   connectionString: connStr,
   ssl: process.env.DB_SSL === 'false' ? false : { rejectUnauthorized: false },
   max: 8
 });
+pool.on('connect', (client) => { client.query('SET search_path TO ' + SCHEMA); });
+pool.on('error', (e) => console.error('Idle DB client error:', e.message));
 
 class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -64,6 +73,7 @@ async function audit(exec, username, action, details) {
 }
 
 async function initDb() {
+  await pool.query('CREATE SCHEMA IF NOT EXISTS ' + SCHEMA);
   await pool.query(`CREATE TABLE IF NOT EXISTS users(
     id SERIAL PRIMARY KEY,
     username TEXT NOT NULL,
