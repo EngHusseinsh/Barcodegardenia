@@ -1,0 +1,11 @@
+{
+  "name": "كوزمتك كاردينيا",
+  "short_name": "كاردينيا",
+  "start_url": "/",
+  "display": "standalone",
+  "dir": "rtl",
+  "lang": "ar",
+  "background_color": "#f6f1ff",
+  "theme_color": "#7c5cc4",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}
