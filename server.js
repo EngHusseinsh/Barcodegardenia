@@ -40,7 +40,7 @@ pool.on('connect', (client) => { client.query('SET search_path TO ' + SCHEMA); }
 pool.on('error', (e) => console.error('Idle DB client error:', e.message));
 
 class HttpError extends Error {
-  constructor(status, message) { super(message); this.status = status; }
+  constructor(status, message, code) { super(message); this.status = status; this.code = code; }
 }
 const ah = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
@@ -214,6 +214,109 @@ async function initDb() {
   await pool.query('CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT \'\')');
   await pool.query('CREATE SEQUENCE IF NOT EXISTS barcode_seq START 1');
 
+  // ----- v3 additions (safe to run repeatedly) -----
+  await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS failed_attempts INTEGER NOT NULL DEFAULT 0');
+  await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS locked_until TIMESTAMPTZ');
+  await pool.query('ALTER TABLE products ADD COLUMN IF NOT EXISTS wholesale_price INTEGER');
+  await pool.query("ALTER TABLE products ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT ''");
+  await pool.query("ALTER TABLE products ADD COLUMN IF NOT EXISTS promo_label TEXT NOT NULL DEFAULT ''");
+  await pool.query('ALTER TABLE products ADD COLUMN IF NOT EXISTS online BOOLEAN NOT NULL DEFAULT TRUE');
+  await pool.query(`CREATE TABLE IF NOT EXISTS product_photos(
+    id SERIAL PRIMARY KEY,
+    product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+    photo TEXT NOT NULL,
+    pos INTEGER NOT NULL DEFAULT 0
+  )`);
+  await pool.query('CREATE INDEX IF NOT EXISTS product_photos_idx ON product_photos (product_id)');
+  await pool.query('ALTER TABLE sales ADD COLUMN IF NOT EXISTS client_ref TEXT');
+  await pool.query('CREATE UNIQUE INDEX IF NOT EXISTS sales_client_ref_idx ON sales (client_ref) WHERE client_ref IS NOT NULL');
+  await pool.query("ALTER TABLE sales ADD COLUMN IF NOT EXISTS tier TEXT NOT NULL DEFAULT 'retail'");
+  await pool.query("ALTER TABLE sales ADD COLUMN IF NOT EXISTS channel TEXT NOT NULL DEFAULT 'store'");
+  await pool.query('ALTER TABLE sales ADD COLUMN IF NOT EXISTS order_id INTEGER');
+  await pool.query(`CREATE TABLE IF NOT EXISTS installment_entries(
+    id SERIAL PRIMARY KEY,
+    sale_id INTEGER NOT NULL REFERENCES sales(id) ON DELETE CASCADE,
+    customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+    due DATE NOT NULL,
+    amount INTEGER NOT NULL,
+    paid_amount INTEGER NOT NULL DEFAULT 0
+  )`);
+  await pool.query('CREATE INDEX IF NOT EXISTS inst_customer_idx ON installment_entries (customer_id)');
+  await pool.query('ALTER TABLE purchases ADD COLUMN IF NOT EXISTS paid INTEGER');
+  await pool.query('UPDATE purchases SET paid = total WHERE paid IS NULL');
+  await pool.query(`CREATE TABLE IF NOT EXISTS supplier_payments(
+    id SERIAL PRIMARY KEY,
+    supplier TEXT NOT NULL,
+    amount INTEGER NOT NULL,
+    username TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    ts TIMESTAMPTZ NOT NULL DEFAULT now()
+  )`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS zones(
+    id SERIAL PRIMARY KEY,
+    name TEXT NOT NULL,
+    fee INTEGER NOT NULL DEFAULT 0,
+    active BOOLEAN NOT NULL DEFAULT TRUE
+  )`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS coupons(
+    id SERIAL PRIMARY KEY,
+    code TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'pct',
+    value INTEGER NOT NULL DEFAULT 0,
+    min_total INTEGER NOT NULL DEFAULT 0,
+    max_uses INTEGER,
+    used INTEGER NOT NULL DEFAULT 0,
+    expires DATE,
+    active BOOLEAN NOT NULL DEFAULT TRUE
+  )`);
+  await pool.query('CREATE UNIQUE INDEX IF NOT EXISTS coupons_code_idx ON coupons (lower(code))');
+  await pool.query(`CREATE TABLE IF NOT EXISTS orders(
+    id SERIAL PRIMARY KEY,
+    ts TIMESTAMPTZ NOT NULL DEFAULT now(),
+    name TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    address TEXT NOT NULL DEFAULT '',
+    zone_name TEXT NOT NULL DEFAULT '',
+    delivery_fee INTEGER NOT NULL DEFAULT 0,
+    coupon_code TEXT NOT NULL DEFAULT '',
+    coupon_discount INTEGER NOT NULL DEFAULT 0,
+    subtotal INTEGER NOT NULL DEFAULT 0,
+    total INTEGER NOT NULL DEFAULT 0,
+    pay_method TEXT NOT NULL DEFAULT 'cod',
+    pay_ref TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'new',
+    note TEXT NOT NULL DEFAULT '',
+    admin_note TEXT NOT NULL DEFAULT '',
+    sale_id INTEGER,
+    handled_by TEXT NOT NULL DEFAULT ''
+  )`);
+  await pool.query('CREATE INDEX IF NOT EXISTS orders_status_idx ON orders (status)');
+  await pool.query(`CREATE TABLE IF NOT EXISTS order_items(
+    id SERIAL PRIMARY KEY,
+    order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    product_id INTEGER,
+    barcode TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '',
+    price INTEGER NOT NULL DEFAULT 0,
+    qty INTEGER NOT NULL DEFAULT 1
+  )`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS push_subs(
+    id SERIAL PRIMARY KEY,
+    endpoint TEXT NOT NULL UNIQUE,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS backups(
+    id SERIAL PRIMARY KEY,
+    ts TIMESTAMPTZ NOT NULL DEFAULT now(),
+    kind TEXT NOT NULL DEFAULT 'auto',
+    username TEXT NOT NULL DEFAULT '',
+    size INTEGER NOT NULL DEFAULT 0,
+    data BYTEA NOT NULL
+  )`);
+
   const c = await pool.query('SELECT count(*)::int AS n FROM users');
   if (c.rows[0].n === 0) {
     const uname = (process.env.ADMIN_USER || 'admin').trim();
@@ -255,7 +358,7 @@ app.get('/photo/:id', ah(async (req, res) => {
 }));
 
 app.use(express.static(path.join(__dirname, 'public'), {
-  setHeaders: (res, p) => { if (p.endsWith('.html')) res.set('Cache-Control', 'no-cache'); }
+  setHeaders: (res, p) => { if (/\.(html|js)$/.test(p)) res.set('Cache-Control', 'no-cache'); }
 }));
 
 // ---------- auth ----------
@@ -288,14 +391,65 @@ const adminOnly = (req, res, next) => {
   next();
 };
 
+// Staff need an admin's password to cancel/return sales or give big discounts.
+async function requireApproval(req, why) {
+  if (req.user.role === 'admin') return req.user.username;
+  const pw = String((req.body && req.body.approver_password) || '');
+  if (!pw) throw new HttpError(403, why || 'هذه العملية تحتاج موافقة المشرف', 'APPROVAL');
+  if (tooMany(req.ip)) throw new HttpError(429, 'محاولات كثيرة، حاول بعد 10 دقائق');
+  const admins = (await pool.query("SELECT username, password_hash FROM users WHERE role='admin' AND active")).rows;
+  for (const a of admins) {
+    if (await bcrypt.compare(pw, a.password_hash)) return a.username;
+  }
+  addFail(req.ip);
+  throw new HttpError(403, 'كلمة مرور المشرف غير صحيحة', 'APPROVAL');
+}
+function addMonths(dateStr, n) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const t = new Date(Date.UTC(y, m - 1 + n, 1));
+  const last = new Date(Date.UTC(t.getUTCFullYear(), t.getUTCMonth() + 1, 0)).getUTCDate();
+  t.setUTCDate(Math.min(d, last));
+  return t.toISOString().slice(0, 10);
+}
+async function allocateEntries(exec, customerId, amount, saleId) {
+  let left = amount;
+  const rows = (await exec.query(
+    'SELECT id, amount, paid_amount FROM installment_entries WHERE customer_id=$1 AND paid_amount < amount' + (saleId ? ' AND sale_id=$2' : '') + ' ORDER BY due, id FOR UPDATE',
+    saleId ? [customerId, saleId] : [customerId])).rows;
+  for (const r of rows) {
+    if (left <= 0) break;
+    const take = Math.min(left, r.amount - r.paid_amount);
+    await exec.query('UPDATE installment_entries SET paid_amount = paid_amount + $1 WHERE id=$2', [take, r.id]);
+    left -= take;
+  }
+}
+
 app.post('/api/login', ah(async (req, res) => {
   const ip = req.ip;
   if (tooMany(ip)) throw new HttpError(429, 'محاولات كثيرة، حاول بعد 10 دقائق');
   const b = req.body || {};
   const r = await pool.query('SELECT * FROM users WHERE lower(username)=lower($1)', [String(b.username || '').trim()]);
   const u = r.rows[0];
+  if (u && u.locked_until && new Date(u.locked_until) > new Date()) {
+    const mins = Math.max(1, Math.ceil((new Date(u.locked_until) - new Date()) / 60000));
+    throw new HttpError(423, 'الحساب مقفل مؤقتاً بسبب محاولات خاطئة كثيرة. حاول بعد ' + mins + ' دقيقة أو اطلب من المشرف فك القفل', 'LOCKED');
+  }
   const ok = !!(u && u.active && await bcrypt.compare(String(b.password || ''), u.password_hash));
-  if (!ok) { addFail(ip); throw new HttpError(401, 'اسم المستخدم أو كلمة المرور غير صحيحة'); }
+  if (!ok) {
+    addFail(ip);
+    if (u && u.active) {
+      const n = (u.failed_attempts || 0) + 1;
+      if (n >= 5) {
+        await pool.query("UPDATE users SET failed_attempts = 0, locked_until = now() + interval '15 minutes' WHERE id=$1", [u.id]);
+        await audit(pool, u.username, 'قفل الحساب', '5 محاولات دخول خاطئة - مقفل 15 دقيقة');
+        throw new HttpError(423, 'تم قفل الحساب 15 دقيقة بسبب 5 محاولات خاطئة', 'LOCKED');
+      }
+      await pool.query('UPDATE users SET failed_attempts = $1 WHERE id=$2', [n, u.id]);
+      throw new HttpError(401, 'اسم المستخدم أو كلمة المرور غير صحيحة (باقي ' + (5 - n) + ' محاولات قبل القفل)');
+    }
+    throw new HttpError(401, 'اسم المستخدم أو كلمة المرور غير صحيحة');
+  }
+  if (u.failed_attempts || u.locked_until) await pool.query('UPDATE users SET failed_attempts = 0, locked_until = NULL WHERE id=$1', [u.id]);
   fails.delete(ip);
   const token = jwt.sign({ uid: u.id }, JWT_SECRET, { expiresIn: '30d' });
   res.json({ token, user: { id: u.id, username: u.username, role: u.role } });
@@ -333,7 +487,7 @@ function nonnegNum(v, label, def) {
   if (!Number.isFinite(n) || n < 0 || n > 1e9) throw new HttpError(400, label + ' غير صالح');
   return Math.round(n * 100) / 100;
 }
-const SETTING_DEFAULTS = { shop_phone: '', shop_address: '', receipt_footer: 'شكراً لزيارتكم', expiry_days: '60', usd_rate: '1500' };
+const SETTING_DEFAULTS = { shop_phone: '', shop_address: '', receipt_footer: 'شكراً لزيارتكم', expiry_days: '60', usd_rate: '1500', staff_max_discount_pct: '10', shop_enabled: '1', shop_banner: '', pay_zain_number: '', shop_note: '' };
 async function loadSettings() {
   const r = await pool.query('SELECT key, value FROM settings');
   const o = Object.assign({}, SETTING_DEFAULTS);
@@ -354,7 +508,8 @@ function ean13(body12) {
 // ---------- settings ----------
 app.get('/api/settings', auth, ah(async (req, res) => {
   const s = await loadSettings();
-  if (req.user.role !== 'admin') delete s.usd_rate;
+  delete s.vapid_private;
+  if (req.user.role !== 'admin') { delete s.usd_rate; delete s.pay_zain_number; }
   res.json(s);
 }));
 
@@ -365,6 +520,15 @@ app.put('/api/settings', auth, adminOnly, ah(async (req, res) => {
   if (b.shop_address !== undefined) out.shop_address = String(b.shop_address).trim().slice(0, 200);
   if (b.receipt_footer !== undefined) out.receipt_footer = String(b.receipt_footer).trim().slice(0, 120);
   if (b.expiry_days !== undefined) out.expiry_days = String(nonneg(b.expiry_days, 'أيام تنبيه الصلاحية', 60) > 730 ? 730 : nonneg(b.expiry_days, 'أيام تنبيه الصلاحية', 60));
+  if (b.staff_max_discount_pct !== undefined) {
+    const n = Number(b.staff_max_discount_pct);
+    if (!Number.isFinite(n) || n < 0 || n > 100) throw new HttpError(400, 'نسبة الخصم المسموحة للموظف غير صالحة');
+    out.staff_max_discount_pct = String(Math.round(n * 10) / 10);
+  }
+  if (b.shop_enabled !== undefined) out.shop_enabled = b.shop_enabled ? '1' : '0';
+  if (b.shop_banner !== undefined) out.shop_banner = String(b.shop_banner).trim().slice(0, 160);
+  if (b.shop_note !== undefined) out.shop_note = String(b.shop_note).trim().slice(0, 300);
+  if (b.pay_zain_number !== undefined) out.pay_zain_number = String(b.pay_zain_number).trim().slice(0, 40);
   if (b.usd_rate !== undefined) {
     const n = Number(b.usd_rate);
     if (!Number.isFinite(n) || n < 1 || n > 100000) throw new HttpError(400, 'سعر الصرف غير صالح');
@@ -390,16 +554,26 @@ const PRODUCT_SELECT = `SELECT p.id, p.barcode, p.name, p.category, p.price, p.c
   FLOOR(EXTRACT(EPOCH FROM p.updated_at))::int AS v,
   to_char(p.expiry, 'YYYY-MM-DD') AS expiry,
   p.cost_usd::float8 AS cost_usd,
-  p.promo_price, to_char(p.promo_until, 'YYYY-MM-DD') AS promo_until,
+  p.promo_price, to_char(p.promo_until, 'YYYY-MM-DD') AS promo_until, p.promo_label,
+  p.wholesale_price, p.description, p.online,
+  (SELECT COALESCE(json_agg(pp.id ORDER BY pp.pos, pp.id), '[]'::json) FROM product_photos pp WHERE pp.product_id = p.id) AS photo_ids,
   ${EFF} AS eff_price,
-  COALESCE(t.q, 0)::int AS sold_today
+  COALESCE(t.q, 0)::int AS sold_today, COALESCE(w.q7, 0)::int AS sold_7, COALESCE(w.q30, 0)::int AS sold_30
   FROM products p
   LEFT JOIN (
     SELECT si.product_id, SUM(si.qty)::int AS q
     FROM sale_items si JOIN sales s ON s.id = si.sale_id
     WHERE s.voided = false AND s.created_at >= (date_trunc('day', now() AT TIME ZONE '${TZ}') AT TIME ZONE '${TZ}')
     GROUP BY si.product_id
-  ) t ON t.product_id = p.id`;
+  ) t ON t.product_id = p.id
+  LEFT JOIN (
+    SELECT si.product_id,
+      SUM(si.qty) FILTER (WHERE s.created_at >= now() - interval '7 days')::int AS q7,
+      SUM(si.qty)::int AS q30
+    FROM sale_items si JOIN sales s ON s.id = si.sale_id
+    WHERE s.voided = false AND s.created_at >= now() - interval '30 days'
+    GROUP BY si.product_id
+  ) w ON w.product_id = p.id`;
 
 function hideAdminFields(p, role) {
   if (p && role !== 'admin') { delete p.cost; delete p.cost_usd; }
@@ -425,6 +599,23 @@ app.get('/api/barcode/new', auth, ah(async (req, res) => {
   throw new HttpError(500, 'تعذر توليد باركود');
 }));
 
+async function addExtraPhotos(exec, productId, list) {
+  if (!Array.isArray(list) || !list.length) return;
+  const cur = (await exec.query('SELECT COUNT(*)::int AS n, COALESCE(MAX(pos),0)::int AS m FROM product_photos WHERE product_id=$1', [productId])).rows[0];
+  if (cur.n + list.length > 4) throw new HttpError(400, 'الحد الأقصى 4 صور إضافية للمادة');
+  let pos = cur.m;
+  for (const ph of list) {
+    const clean = cleanPhoto(ph);
+    if (!clean) continue;
+    await exec.query('INSERT INTO product_photos(product_id, photo, pos) VALUES($1,$2,$3)', [productId, clean, ++pos]);
+  }
+}
+function optPrice(v, label) {
+  if (v === undefined) return undefined;
+  if (v === null || v === '') return null;
+  return nonneg(v, label);
+}
+
 app.post('/api/products', auth, ah(async (req, res) => {
   const b = req.body || {};
   const isAdmin = req.user.role === 'admin';
@@ -442,23 +633,44 @@ app.post('/api/products', auth, ah(async (req, res) => {
   if (costUsd > 0) cost = Math.round(costUsd * rate);
   const photo = cleanPhoto(b.photo);
   const expiry = dateOrNull(b.expiry, 'تاريخ الصلاحية');
-  let promoPrice = null, promoUntil = null;
-  if (isAdmin && b.promo_price !== undefined && b.promo_price !== '' && b.promo_price !== null) {
-    promoPrice = nonneg(b.promo_price, 'سعر العرض');
-    promoUntil = dateOrNull(b.promo_until, 'تاريخ انتهاء العرض') || null;
+  const description = String(b.description || '').trim().slice(0, 1500);
+  let promoPrice = null, promoUntil = null, wholesale = null, promoLabel = '', online = true;
+  if (isAdmin) {
+    if (b.promo_price !== undefined && b.promo_price !== '' && b.promo_price !== null) {
+      promoPrice = nonneg(b.promo_price, 'سعر العرض');
+      promoUntil = dateOrNull(b.promo_until, 'تاريخ انتهاء العرض') || null;
+    }
+    const w = optPrice(b.wholesale_price, 'سعر الجملة');
+    wholesale = w === undefined ? null : w;
+    promoLabel = String(b.promo_label || '').trim().slice(0, 60);
+    online = b.online !== false;
   }
-  let r;
+  const client = await pool.connect();
+  let newId;
   try {
-    r = await pool.query(
-      `INSERT INTO products(barcode,name,category,price,cost,cost_usd,qty,low_threshold,photo,expiry,promo_price,promo_until)
-       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`,
-      [barcode, name, category, price, cost, costUsd, qty, thr, photo === undefined ? null : photo, expiry || null, promoPrice, promoUntil]);
+    await client.query('BEGIN');
+    try {
+      const r = await client.query(
+        `INSERT INTO products(barcode,name,category,price,cost,cost_usd,qty,low_threshold,photo,expiry,promo_price,promo_until,
+           wholesale_price,description,promo_label,online)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id`,
+        [barcode, name, category, price, cost, costUsd, qty, thr, photo === undefined ? null : photo, expiry || null, promoPrice, promoUntil,
+          wholesale, description, promoLabel, online]);
+      newId = r.rows[0].id;
+    } catch (e) {
+      if (e.code === '23505') throw new HttpError(409, 'هذا الباركود مسجّل مسبقاً');
+      throw e;
+    }
+    await addExtraPhotos(client, newId, b.extra_photos_add);
+    await audit(client, req.user.username, 'إضافة مادة', name + ' (' + barcode + ') السعر ' + price + ' الكمية ' + qty);
+    await client.query('COMMIT');
   } catch (e) {
-    if (e.code === '23505') throw new HttpError(409, 'هذا الباركود مسجّل مسبقاً');
+    await client.query('ROLLBACK').catch(() => {});
     throw e;
+  } finally {
+    client.release();
   }
-  await audit(pool, req.user.username, 'إضافة مادة', name + ' (' + barcode + ') السعر ' + price + ' الكمية ' + qty);
-  res.status(201).json(await getProduct(r.rows[0].id, req.user.role));
+  res.status(201).json(await getProduct(newId, req.user.role));
 }));
 
 app.put('/api/products/:id', auth, ah(async (req, res) => {
@@ -478,12 +690,18 @@ app.put('/api/products/:id', auth, ah(async (req, res) => {
     const price = b.price !== undefined ? nonneg(b.price, 'السعر') : cur.price;
     const qty = b.qty !== undefined ? nonneg(b.qty, 'الكمية') : cur.qty;
     const thr = b.low_threshold !== undefined ? nonneg(b.low_threshold, 'حد التنبيه', 3) : cur.low_threshold;
+    const description = b.description !== undefined ? String(b.description).trim().slice(0, 1500) : cur.description;
     let cost = cur.cost;
     let costUsd = Number(cur.cost_usd);
+    let wholesale = cur.wholesale_price, promoLabel = cur.promo_label, online = cur.online;
     if (isAdmin) {
       if (b.cost !== undefined) cost = nonneg(b.cost, 'سعر الشراء', 0);
       if (b.cost_usd !== undefined) costUsd = nonnegNum(b.cost_usd, 'سعر الشراء بالدولار', 0);
       if (costUsd > 0) cost = Math.round(costUsd * rate);
+      const w = optPrice(b.wholesale_price, 'سعر الجملة');
+      if (w !== undefined) wholesale = w;
+      if (b.promo_label !== undefined) promoLabel = String(b.promo_label).trim().slice(0, 60);
+      if (b.online !== undefined) online = !!b.online;
     }
     const ph = cleanPhoto(b.photo);
     const photo = ph === undefined ? cur.photo : ph;
@@ -500,15 +718,22 @@ app.put('/api/products/:id', auth, ah(async (req, res) => {
     }
     await client.query(
       `UPDATE products SET name=$1, category=$2, price=$3, cost=$4, cost_usd=$5, qty=$6, low_threshold=$7, photo=$8,
-         expiry=$9, promo_price=$10, promo_until=$11, updated_at=now() WHERE id=$12`,
-      [name, category, price, cost, costUsd, qty, thr, photo, expiry || null, promoPrice, promoUntil || null, id]);
+         expiry=$9, promo_price=$10, promo_until=$11, wholesale_price=$12, description=$13, promo_label=$14, online=$15, updated_at=now() WHERE id=$16`,
+      [name, category, price, cost, costUsd, qty, thr, photo, expiry || null, promoPrice, promoUntil || null, wholesale, description, promoLabel, online, id]);
+    if (Array.isArray(b.extra_photos_remove) && b.extra_photos_remove.length) {
+      await client.query('DELETE FROM product_photos WHERE product_id=$1 AND id = ANY($2::int[])',
+        [id, b.extra_photos_remove.map((x) => toInt(x, 0))]);
+    }
+    await addExtraPhotos(client, id, b.extra_photos_add);
     const ch = [];
     if (price !== cur.price) ch.push('السعر ' + cur.price + ' ← ' + price);
     if (qty !== cur.qty) ch.push('الكمية ' + cur.qty + ' ← ' + qty);
     if (name !== cur.name) ch.push('الاسم ' + cur.name + ' ← ' + name);
     if (cost !== cur.cost) ch.push('سعر الشراء ' + cur.cost + ' ← ' + cost);
+    if ((wholesale || null) !== (cur.wholesale_price || null)) ch.push('سعر الجملة ' + (cur.wholesale_price || '-') + ' ← ' + (wholesale || '-'));
     if ((expiry || null) !== (cur.expiry_s || null)) ch.push('الصلاحية ' + (cur.expiry_s || '-') + ' ← ' + (expiry || '-'));
     if ((promoPrice || null) !== (cur.promo_price || null)) ch.push('سعر العرض ' + (cur.promo_price || '-') + ' ← ' + (promoPrice || '-'));
+    if (online !== cur.online) ch.push(online ? 'إظهار بالمتجر' : 'إخفاء من المتجر');
     if (ph !== undefined) ch.push(ph === null ? 'حذف الصورة' : 'تغيير الصورة');
     if (ch.length) await audit(client, req.user.username, 'تعديل مادة', name + ' (' + cur.barcode + '): ' + ch.join('، '));
     await client.query('COMMIT');
@@ -594,7 +819,8 @@ app.post('/api/products/import', auth, adminOnly, ah(async (req, res) => {
 const CUSTOMER_SELECT = `SELECT c.id, c.name, c.phone, c.note,
   (COALESCE((SELECT SUM(s.total - s.paid) FROM sales s WHERE s.customer_id = c.id AND s.voided = false), 0)
    - COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp WHERE cp.customer_id = c.id), 0)
-   - COALESCE((SELECT SUM(r.debt_offset) FROM returns r JOIN sales s2 ON s2.id = r.sale_id WHERE s2.customer_id = c.id AND s2.voided = false), 0))::float8 AS balance
+   - COALESCE((SELECT SUM(r.debt_offset) FROM returns r JOIN sales s2 ON s2.id = r.sale_id WHERE s2.customer_id = c.id AND s2.voided = false), 0))::float8 AS balance,
+  COALESCE((SELECT SUM(ie.amount - ie.paid_amount) FROM installment_entries ie WHERE ie.customer_id = c.id AND ie.paid_amount < ie.amount AND ie.due < ${TODAY_SQL}), 0)::float8 AS overdue
   FROM customers c`;
 
 app.get('/api/customers', auth, ah(async (req, res) => {
@@ -646,7 +872,9 @@ app.get('/api/customers/:id/history', auth, ah(async (req, res) => {
     'SELECT id, created_at, total, paid, method, voided FROM sales WHERE customer_id=$1 ORDER BY created_at DESC LIMIT 50', [id]);
   const pays = await pool.query(
     'SELECT id, ts, amount, method, username, note FROM customer_payments WHERE customer_id=$1 ORDER BY ts DESC LIMIT 50', [id]);
-  res.json({ customer: c, sales: sales.rows, payments: pays.rows });
+  const entries = await pool.query(
+    "SELECT id, sale_id, to_char(due,'YYYY-MM-DD') AS due, amount, paid_amount FROM installment_entries WHERE customer_id=$1 ORDER BY due, id", [id]);
+  res.json({ customer: c, sales: sales.rows, payments: pays.rows, entries: entries.rows });
 }));
 
 app.post('/api/customers/:id/payments', auth, ah(async (req, res) => {
@@ -658,16 +886,44 @@ app.post('/api/customers/:id/payments', auth, ah(async (req, res) => {
   if (amount <= 0) throw new HttpError(400, 'اكتب مبلغ الدفعة');
   const method = ['cash', 'zain', 'card'].includes(b.method) ? b.method : 'cash';
   const note = String(b.note || '').trim().slice(0, 200);
-  await pool.query('INSERT INTO customer_payments(customer_id, amount, method, username, note) VALUES($1,$2,$3,$4,$5)',
-    [id, amount, method, req.user.username, note]);
+  const pc = await pool.connect();
+  try {
+    await pc.query('BEGIN');
+    await pc.query('INSERT INTO customer_payments(customer_id, amount, method, username, note) VALUES($1,$2,$3,$4,$5)',
+      [id, amount, method, req.user.username, note]);
+    await allocateEntries(pc, id, amount);
+    await pc.query('COMMIT');
+  } catch (e) {
+    await pc.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    pc.release();
+  }
   await audit(pool, req.user.username, 'تسديد دفعة', c.name + ' - ' + amount);
   const out = (await pool.query(CUSTOMER_SELECT + ' WHERE c.id=$1', [id])).rows[0];
   res.status(201).json(out);
 }));
 
 // ---------- sales ----------
+async function saleReceipt(id) {
+  const s = (await pool.query(
+    `SELECT s.id, s.created_at, s.username AS seller, s.subtotal, s.discount, s.total, s.method, s.paid, s.tier, s.customer_id, s.channel,
+            COALESCE(c.name,'') AS customer_name, s.voided
+     FROM sales s LEFT JOIN customers c ON c.id = s.customer_id WHERE s.id=$1`, [id])).rows[0];
+  if (!s) return null;
+  const items = (await pool.query('SELECT id, name, price, qty, returned_qty FROM sale_items WHERE sale_id=$1 ORDER BY id', [id])).rows;
+  const entries = (await pool.query("SELECT to_char(due,'YYYY-MM-DD') AS due, amount FROM installment_entries WHERE sale_id=$1 ORDER BY due, id", [id])).rows;
+  return Object.assign({}, s, { remaining: s.total - s.paid, items, installments: entries });
+}
+
 app.post('/api/sales', auth, ah(async (req, res) => {
   const b = req.body || {};
+  const clientRef = b.client_ref ? String(b.client_ref).slice(0, 64) : null;
+  if (clientRef) {
+    const ex = (await pool.query('SELECT id FROM sales WHERE client_ref=$1', [clientRef])).rows[0];
+    if (ex) return res.status(200).json(await saleReceipt(ex.id));
+  }
+  const tier = b.tier === 'wholesale' ? 'wholesale' : 'retail';
   const items = Array.isArray(b.items) ? b.items : [];
   if (!items.length || items.length > 200) throw new HttpError(400, 'السلة فارغة');
   const method = METHODS.includes(b.method) ? b.method : 'cash';
@@ -691,17 +947,26 @@ app.post('/api/sales', auth, ah(async (req, res) => {
       customerName = cr.rows[0].name;
     }
     const pr = await client.query(
-      `SELECT p.id, p.barcode, p.name, ${EFF} AS price, p.cost, p.qty
+      `SELECT p.id, p.barcode, p.name, ${EFF} AS price, p.wholesale_price, p.cost, p.qty
        FROM products p WHERE p.id = ANY($1::int[]) ORDER BY p.id FOR UPDATE OF p`, [ids]);
     if (pr.rows.length !== ids.length) throw new HttpError(400, 'إحدى المواد لم تعد موجودة، حدّث الصفحة');
     let subtotal = 0;
     const lines = pr.rows.map((p) => {
       const q = want.get(p.id);
-      subtotal += p.price * q;
-      return { id: p.id, barcode: p.barcode, name: p.name, price: p.price, cost: p.cost, qty: q };
+      const price = (tier === 'wholesale' && p.wholesale_price > 0) ? p.wholesale_price : p.price;
+      subtotal += price * q;
+      return { id: p.id, barcode: p.barcode, name: p.name, price, cost: p.cost, qty: q };
     });
     let discount = nonneg(b.discount, 'الخصم', 0);
     if (discount > subtotal) discount = subtotal;
+    let approvedBy = '';
+    if (req.user.role !== 'admin' && discount > 0) {
+      const mp = Number((await loadSettings()).staff_max_discount_pct);
+      const maxPct = Number.isFinite(mp) ? mp : 10;
+      if (discount > Math.floor(subtotal * maxPct / 100)) {
+        approvedBy = await requireApproval(req, 'الخصم أكبر من المسموح للموظف (' + maxPct + '%) ويحتاج موافقة المشرف');
+      }
+    }
     const total = subtotal - discount;
     let paid = total;
     if (method === 'credit') {
@@ -709,9 +974,26 @@ app.post('/api/sales', auth, ah(async (req, res) => {
       if (paid > total) paid = total;
     }
     const s = await client.query(
-      'INSERT INTO sales(user_id, username, subtotal, discount, total, customer_id, method, paid) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id, created_at',
-      [req.user.id, req.user.username, subtotal, discount, total, customerId, method, paid]);
+      'INSERT INTO sales(user_id, username, subtotal, discount, total, customer_id, method, paid, client_ref, tier) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id, created_at',
+      [req.user.id, req.user.username, subtotal, discount, total, customerId, method, paid, clientRef, tier]);
     const sid = s.rows[0].id;
+    const inst = b.installments && typeof b.installments === 'object' ? b.installments : null;
+    let schedule = [];
+    if (inst) {
+      if (method !== 'credit' || !customerId) throw new HttpError(400, 'التقسيط يحتاج اختيار زبونة وطريقة الدفع آجل');
+      const months = Math.min(Math.max(toInt(inst.months, 0), 1), 36);
+      const remaining = total - paid;
+      if (remaining <= 0) throw new HttpError(400, 'لا يوجد مبلغ متبقي للتقسيط');
+      const first = dateOrNull(inst.first_due, 'تاريخ أول قسط') || addMonths(todayBaghdad(), 1);
+      const each = Math.floor(remaining / months);
+      for (let i = 0; i < months; i++) {
+        const due = addMonths(first, i);
+        const amount = i === months - 1 ? remaining - each * (months - 1) : each;
+        await client.query('INSERT INTO installment_entries(sale_id, customer_id, due, amount) VALUES($1,$2,$3,$4)', [sid, customerId, due, amount]);
+        schedule.push({ due, amount });
+      }
+    }
+    if (approvedBy) await audit(client, req.user.username, 'موافقة مشرف على خصم', 'وصل ' + sid + ' خصم ' + discount + ' - وافق ' + approvedBy);
     for (const l of lines) {
       await client.query('INSERT INTO sale_items(sale_id, product_id, barcode, name, price, cost, qty) VALUES($1,$2,$3,$4,$5,$6,$7)',
         [sid, l.id, l.barcode, l.name, l.price, l.cost, l.qty]);
@@ -721,18 +1003,23 @@ app.post('/api/sales', auth, ah(async (req, res) => {
     res.status(201).json({
       id: sid, created_at: s.rows[0].created_at, seller: req.user.username,
       subtotal, discount, total, method, paid, remaining: total - paid,
-      customer_id: customerId, customer_name: customerName,
+      customer_id: customerId, customer_name: customerName, tier, installments: schedule,
       items: lines.map((l) => ({ name: l.name, price: l.price, qty: l.qty }))
     });
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
+    if (e.code === '23505' && clientRef) {
+      const ex = (await pool.query('SELECT id FROM sales WHERE client_ref=$1', [clientRef])).rows[0];
+      if (ex) return res.status(200).json(await saleReceipt(ex.id));
+    }
     throw e;
   } finally {
     client.release();
   }
 }));
 
-app.delete('/api/sales/:id', auth, adminOnly, ah(async (req, res) => {
+app.delete('/api/sales/:id', auth, ah(async (req, res) => {
+  const approver = await requireApproval(req, 'إلغاء الوصل يحتاج موافقة المشرف');
   const id = toInt(req.params.id, 0);
   const client = await pool.connect();
   try {
@@ -743,11 +1030,12 @@ app.delete('/api/sales/:id', auth, adminOnly, ah(async (req, res) => {
     const rc = await client.query('SELECT 1 FROM returns WHERE sale_id=$1 LIMIT 1', [id]);
     if (rc.rows.length) throw new HttpError(409, 'هذا الوصل فيه مرتجعات ولا يمكن إلغاؤه');
     await client.query('UPDATE sales SET voided = true WHERE id=$1', [id]);
+    await client.query('DELETE FROM installment_entries WHERE sale_id=$1', [id]);
     const items = (await client.query('SELECT product_id, qty FROM sale_items WHERE sale_id=$1', [id])).rows;
     for (const it of items) {
       if (it.product_id) await client.query('UPDATE products SET qty = qty + $1, updated_at = now() WHERE id=$2', [it.qty, it.product_id]);
     }
-    await audit(client, req.user.username, 'إلغاء وصل', 'وصل رقم ' + id + ' بمبلغ ' + s.total + ' (أُرجعت الكميات للمخزن)');
+    await audit(client, req.user.username, 'إلغاء وصل', 'وصل رقم ' + id + ' بمبلغ ' + s.total + ' (أُرجعت الكميات للمخزن)' + (approver !== req.user.username ? ' - وافق ' + approver : ''));
     await client.query('COMMIT');
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
@@ -758,7 +1046,8 @@ app.delete('/api/sales/:id', auth, adminOnly, ah(async (req, res) => {
   res.json({ ok: true });
 }));
 
-app.post('/api/sales/:id/return', auth, adminOnly, ah(async (req, res) => {
+app.post('/api/sales/:id/return', auth, ah(async (req, res) => {
+  const approver = await requireApproval(req, 'المرتجع يحتاج موافقة المشرف');
   const id = toInt(req.params.id, 0);
   const b = req.body || {};
   const list = Array.isArray(b.items) ? b.items : [];
@@ -789,6 +1078,7 @@ app.post('/api/sales/:id/return', auth, adminOnly, ah(async (req, res) => {
       const outstanding = Math.max(s.total - s.paid - prev, 0);
       offset = Math.min(outstanding, refund);
     }
+    if (offset > 0) await allocateEntries(client, s.customer_id, offset, id);
     const note = String(b.note || '').trim().slice(0, 200);
     const rr = await client.query('INSERT INTO returns(sale_id, username, refund, debt_offset, note) VALUES($1,$2,$3,$4,$5) RETURNING id',
       [id, req.user.username, refund, offset, note]);
@@ -798,7 +1088,7 @@ app.post('/api/sales/:id/return', auth, adminOnly, ah(async (req, res) => {
       await client.query('UPDATE sale_items SET returned_qty = returned_qty + $1 WHERE id=$2', [q, si.id]);
       if (si.product_id) await client.query('UPDATE products SET qty = qty + $1, updated_at = now() WHERE id=$2', [q, si.product_id]);
     }
-    await audit(client, req.user.username, 'مرتجع', 'وصل رقم ' + id + ' - مبلغ الإرجاع ' + refund + (offset ? ' (خُصم من الدين ' + offset + ')' : ''));
+    await audit(client, req.user.username, 'مرتجع', 'وصل رقم ' + id + ' - مبلغ الإرجاع ' + refund + (offset ? ' (خُصم من الدين ' + offset + ')' : '') + (approver !== req.user.username ? ' - وافق ' + approver : ''));
     await client.query('COMMIT');
     res.json({ refund, debt_offset: offset, cash_refund: refund - offset });
   } catch (e) {
@@ -843,7 +1133,7 @@ app.delete('/api/expenses/:id', auth, adminOnly, ah(async (req, res) => {
 
 // ---------- purchases / receiving goods (admin) ----------
 app.get('/api/purchases', auth, adminOnly, ah(async (req, res) => {
-  const pr = await pool.query('SELECT id, ts, username, supplier, total, note FROM purchases ORDER BY id DESC LIMIT 60');
+  const pr = await pool.query('SELECT id, ts, username, supplier, total, paid, note FROM purchases ORDER BY id DESC LIMIT 60');
   const ids = pr.rows.map((p) => p.id);
   const items = ids.length
     ? (await pool.query("SELECT purchase_id, name, qty, cost, to_char(expiry,'YYYY-MM-DD') AS expiry FROM purchase_items WHERE purchase_id = ANY($1::int[]) ORDER BY id", [ids])).rows
@@ -892,10 +1182,11 @@ app.post('/api/purchases', auth, adminOnly, ah(async (req, res) => {
       total += qty * cost;
       done.push(cur.name + ' ×' + qty);
     }
-    await client.query('UPDATE purchases SET total=$1 WHERE id=$2', [total, pid]);
+    const paidIn = (b.paid === undefined || b.paid === '' || b.paid === null) ? total : Math.min(nonneg(b.paid, 'المبلغ المدفوع'), total);
+    await client.query('UPDATE purchases SET total=$1, paid=$3 WHERE id=$2', [total, pid, paidIn]);
     await audit(client, req.user.username, 'استلام بضاعة', (supplier ? supplier + ': ' : '') + done.join('، ').slice(0, 800));
     await client.query('COMMIT');
-    res.status(201).json({ id: pid, total });
+    res.status(201).json({ id: pid, total, paid: paidIn });
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
     throw e;
@@ -1099,7 +1390,7 @@ app.get('/api/report/range', auth, adminOnly, ah(async (req, res) => {
 
 // ---------- users (admin) ----------
 app.get('/api/users', auth, adminOnly, ah(async (req, res) => {
-  const r = await pool.query('SELECT id, username, role, active, created_at FROM users ORDER BY id');
+  const r = await pool.query('SELECT id, username, role, active, created_at, (locked_until IS NOT NULL AND locked_until > now()) AS locked FROM users ORDER BY id');
   res.json(r.rows);
 }));
 
@@ -1128,7 +1419,7 @@ app.put('/api/users/:id', auth, adminOnly, ah(async (req, res) => {
   if (b.password !== undefined) {
     const pw = String(b.password);
     if (pw.length < 6) throw new HttpError(400, 'كلمة المرور 6 أحرف على الأقل');
-    await pool.query('UPDATE users SET password_hash=$1 WHERE id=$2', [await bcrypt.hash(pw, 10), id]);
+    await pool.query('UPDATE users SET password_hash=$1, failed_attempts=0, locked_until=NULL WHERE id=$2', [await bcrypt.hash(pw, 10), id]);
     await audit(pool, req.user.username, 'تغيير كلمة مرور', u.username);
   }
   if (b.active !== undefined) {
@@ -1140,6 +1431,10 @@ app.put('/api/users/:id', auth, adminOnly, ah(async (req, res) => {
     if (id === req.user.id) throw new HttpError(400, 'لا يمكنك تغيير صلاحية حسابك');
     await pool.query('UPDATE users SET role=$1 WHERE id=$2', [b.role === 'admin' ? 'admin' : 'staff', id]);
     await audit(pool, req.user.username, 'تغيير صلاحية', u.username + ' ← ' + (b.role === 'admin' ? 'مشرف' : 'موظف'));
+  }
+  if (b.unlock) {
+    await pool.query('UPDATE users SET failed_attempts = 0, locked_until = NULL WHERE id=$1', [id]);
+    await audit(pool, req.user.username, 'فك قفل حساب', u.username);
   }
   res.json({ ok: true });
 }));
@@ -1154,14 +1449,26 @@ app.delete('/api/users/:id', auth, adminOnly, ah(async (req, res) => {
 }));
 
 app.get('/api/audit', auth, adminOnly, ah(async (req, res) => {
-  const r = await pool.query('SELECT id, ts, username, action, details FROM audit ORDER BY id DESC LIMIT 200');
+  const from = req.query.from ? checkDate(req.query.from) : null;
+  const to = req.query.to ? checkDate(req.query.to) : null;
+  const q = String(req.query.q || '').trim().slice(0, 60);
+  const r = await pool.query(
+    `SELECT id, ts, username, action, details FROM audit
+     WHERE ($1::date IS NULL OR ${DAYC('ts')} >= $1::date) AND ($2::date IS NULL OR ${DAYC('ts')} <= $2::date)
+       AND ($3 = '' OR (username || ' ' || action || ' ' || details) ILIKE '%' || $3 || '%')
+     ORDER BY id DESC LIMIT 500`, [from, to, q]);
   res.json(r.rows);
 }));
+
+const extras = require('./extras')({
+  app, pool, auth, adminOnly, ah, HttpError, audit, nonneg, nonnegNum, toInt, dateOrNull, checkDate, cleanPhoto,
+  TZ, DAYC, TODAY_SQL, EFF, loadSettings, getRate, requireApproval, tooMany, addFail, todayBaghdad, saleReceipt, bcrypt, path, CUSTOMER_SELECT
+});
 
 app.use('/api', (req, res) => res.status(404).json({ error: 'غير موجود' }));
 
 app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
-  if (err instanceof HttpError) return res.status(err.status).json({ error: err.message });
+  if (err instanceof HttpError) return res.status(err.status).json({ error: err.message, code: err.code });
   if (err && err.type === 'entity.too.large') return res.status(413).json({ error: 'حجم البيانات كبير جداً' });
   if (err && err.status && err.status < 500) return res.status(err.status).json({ error: 'طلب غير صالح' });
   console.error(err);
@@ -1169,5 +1476,6 @@ app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
 });
 
 initDb()
+  .then(() => extras.init())
   .then(() => app.listen(PORT, () => console.log('Cosmetic Gardenia running on port ' + PORT)))
   .catch((e) => { console.error('Database init failed:', e); process.exit(1); });
